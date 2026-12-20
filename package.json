@@ -37,12 +37,12 @@
     "flow": "flow",
     "lib": "rollup -c",
     "lint": "eslint .",
-    "precommit": "lint-staged && npm-run-all test lib flow types",
+    "precommit": "lint-staged && npm-run-all test lib flow types types.masonfile",
     "prepare": "npm-run-all clean -p lib types",
     "test": "node -r sucrase/register --test Masonfile.test.ts && nyc mocha test/**/*.ts",
     "types.masonfile": "tsc -p tsconfig.masonfile.json",
     "types": "tsc",
-    "verify": "npm-run-all lint test flow types"
+    "verify": "npm-run-all lint test flow types types.masonfile"
   },
   "husky": {
     "hooks": {
