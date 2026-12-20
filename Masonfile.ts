@@ -55,6 +55,11 @@ interface PackConfig {
   failureLogs?: string[]
   /** The build stage's limit. */
   timeout: Duration
+  /**
+   * How long the build stage may print nothing before Mason stops it. A
+   * native build is quiet while it compiles. Default 30m.
+   */
+  activityTimeout?: Duration
 }
 
 /** A JavaScript library: packed on a Linux node, where `npm pack` builds it. */
@@ -93,9 +98,10 @@ export function setup(m: Setup): void {
     'build',
     {
       triggers: [{ request: true }],
-      // Above the longest build stage (4h) plus the upload, so a stage's own
-      // limit is the one that applies.
-      timeout: '5h',
+      // Mason starts this clock when the run is requested, queueing included,
+      // so it leaves room for a busy builder on top of the longest build
+      // stage (4h) and the upload.
+      timeout: '12h',
       params: {
         pack: {
           type: 'boolean',
@@ -122,7 +128,7 @@ export function setup(m: Setup): void {
           on: PACK.native ? MAC : LINUX,
           tools: PACK.tools,
           timeout: PACK.timeout,
-          activityTimeout: '30m',
+          activityTimeout: PACK.activityTimeout ?? '30m',
           run: packBuild
         })
         w.stage('upload', {
@@ -131,6 +137,9 @@ export function setup(m: Setup): void {
           secrets: ['DEV_SPACE'],
           timeout: '30m',
           activityTimeout: '10m',
+          // Safe to repeat: a name already in the Space is reused, never
+          // replaced.
+          retry: { attempts: 3, on: ['failed'] },
           run: packUpload
         })
       } else {
@@ -244,14 +253,11 @@ export function parsePinsIntegrity(
 }
 
 /**
- * Each tarball URL the lockfile resolves to, with the integrities it records
- * for it: package-lock.json's packages (and a v1 lockfile's nested
- * dependencies), or yarn.lock's entries.
+ * Each tarball URL package-lock.json resolves to, with the integrities it
+ * records for it: its packages, and a v1 lockfile's nested dependencies. A
+ * yarn repository takes no pins (refuseYarnPins), so yarn.lock is never read.
  */
-export function lockedIntegrities(
-  lockfile: string,
-  installer: 'npm' | 'yarn' = PACK.installer
-): Map<string, string[]> {
+export function lockedIntegrities(lockfile: string): Map<string, string[]> {
   const out = new Map<string, string[]>()
   const add = (resolved: unknown, sum: unknown): void => {
     if (typeof resolved !== 'string') return
@@ -259,15 +265,6 @@ export function lockedIntegrities(
     const list = out.get(url) ?? []
     list.push(typeof sum === 'string' ? sum : '')
     out.set(url, list)
-  }
-  if (installer === 'yarn') {
-    for (const entry of lockfile.split(/\n\s*\n/)) {
-      const resolved = /^\s+resolved "([^"]+)"/m.exec(entry)
-      if (resolved == null) continue
-      const sum = /^\s+integrity "?([^"\n]+?)"?\s*$/m.exec(entry)
-      add(resolved[1], sum?.[1])
-    }
-    return out
   }
   const lock = JSON.parse(lockfile)
   for (const entry of Object.values<any>(lock.packages ?? {})) {
@@ -311,15 +308,9 @@ export function checkPinIntegrity(
   }
 }
 
-/** The lockfile the installer wrote. */
+/** The lockfile npm wrote. */
 export async function readLockfile(workspace: string): Promise<string> {
-  return await readFile(
-    join(
-      workspace,
-      PACK.installer === 'yarn' ? 'yarn.lock' : 'package-lock.json'
-    ),
-    'utf8'
-  )
+  return await readFile(join(workspace, 'package-lock.json'), 'utf8')
 }
 
 /** The pins in a stable order, as the hash and pack.json carry them. */
@@ -420,13 +411,29 @@ export function buildEnv(): Record<string, string> {
   return { ...PACK.env, HUSKY: '0', CI: 'true' }
 }
 
+/**
+ * Fails when a yarn repository is given pins. Yarn 1 locks a tarball URL with
+ * its sha1 and no integrity line, so a pin's sha512 has nothing to be checked
+ * against.
+ */
+export function refuseYarnPins(
+  pins: Record<string, string>,
+  installer: 'npm' | 'yarn' = PACK.installer
+): void {
+  if (installer === 'yarn' && Object.keys(pins).length > 0) {
+    throw new Error(
+      'pins: this repository installs with yarn 1, whose lockfile records no sha512 for a tarball URL to check a pin against, so its pack takes no pins'
+    )
+  }
+}
+
 /** The install that fits the lockfile, refreshed first when pins changed package.json. */
 export function installCommands(pinned: boolean): string[] {
   if (PACK.installer === 'yarn') {
-    const yarn = 'npx --yes yarn@1.22.22'
-    return pinned
-      ? [`${yarn} install --ignore-scripts --non-interactive`]
-      : [`${yarn} install --frozen-lockfile --ignore-scripts --non-interactive`]
+    // refuseYarnPins keeps pins away from a yarn install.
+    return [
+      'npx --yes yarn@1.22.22 install --frozen-lockfile --ignore-scripts --non-interactive'
+    ]
   }
   return pinned
     ? [
@@ -450,21 +457,28 @@ export function withPath(
 }
 
 /**
- * Checks that each command the build needs is on PATH, so a Mac missing one
- * fails at once, naming it, rather than deep inside a native build. Mason
- * installs Homebrew packages from the stage's tools.brew; this installs
- * nothing.
+ * Checks that each command the build needs is on PATH, so a Mac missing any
+ * fails at once, naming every one missing, rather than deep inside a native
+ * build. Mason installs Homebrew packages from the stage's tools.brew; this
+ * installs nothing.
  */
 export async function ensureCommands(
   ctx: Stage,
   env: Record<string, string>,
   commands: string[] = PACK.commands ?? []
 ): Promise<void> {
+  const missing: string[] = []
   for (const cmd of commands) {
     const opts = { env, allowFailure: true, quiet: true }
     if ((await ctx.sh(withPath(`command -v ${cmd}`), opts)).code !== 0) {
-      throw new Error(`the build needs ${cmd}, which is not on PATH`)
+      missing.push(cmd)
     }
+  }
+  if (missing.length > 0) {
+    const verb = missing.length === 1 ? 'is' : 'are'
+    throw new Error(
+      `the build needs ${missing.join(', ')}, which ${verb} not on PATH`
+    )
   }
 }
 
@@ -484,8 +498,29 @@ export async function printFailureLogs(
   }
 }
 
+/**
+ * Fails unless the tarball holds package.json's main, so a pack whose build
+ * never ran (prepare skipped, say) is never uploaded.
+ */
+export async function checkPackedMain(
+  ctx: Stage,
+  pkg: Record<string, any>,
+  tarball: string
+): Promise<void> {
+  if (typeof pkg.main !== 'string' || pkg.main === '') return
+  const main = pkg.main.replace(/^\.\//, '')
+  const result = await ctx.sh(`tar -tzf ${tarball} 'package/${main}'`, {
+    allowFailure: true,
+    quiet: true
+  })
+  if (result.code !== 0) {
+    throw new Error(`the tarball has no ${main}, package.json's main`)
+  }
+}
+
 export async function packBuild(ctx: Stage): Promise<PackBuild> {
   const pins = parsePins(ctx.run.params.pins)
+  refuseYarnPins(pins)
   const sums = parsePinsIntegrity(ctx.run.params.pinsIntegrity, pins)
   const pkgPath = join(ctx.workspace, 'package.json')
   const pkg = JSON.parse(await readFile(pkgPath, 'utf8'))
@@ -520,7 +555,10 @@ export async function packBuild(ctx: Stage): Promise<PackBuild> {
   await mkdir(out, { recursive: true })
   await ctx.log.section('pack', async () => {
     try {
-      await ctx.sh(withPath(`npm pack --pack-destination ${OUT}`), { env })
+      await ctx.sh(
+        withPath(`npm pack --ignore-scripts=false --pack-destination ${OUT}`),
+        { env }
+      )
     } catch (error) {
       await printFailureLogs(ctx)
       throw error
@@ -530,6 +568,7 @@ export async function packBuild(ctx: Stage): Promise<PackBuild> {
   if (packed.length !== 1) {
     throw new Error(`npm pack left ${packed.length} tarballs in ${OUT}`)
   }
+  await checkPackedMain(ctx, pkg, `${OUT}/${packed[0]}`)
   const name = tarballName(pkg.name, pkg.version, ctx.run.commit, pins)
   await rename(join(out, packed[0]), join(out, name))
   const result: PackBuild = {
@@ -592,7 +631,11 @@ export async function packUpload(
     // Never overwrite a name: record what is already served under it.
     ctx.log.info(`${build.name} is already in the Space; not uploading`)
     const got = await http(url)
-    if (got.status !== 200) throw new Error(`GET ${url} answered ${got.status}`)
+    if (got.status !== 200) {
+      throw new Error(
+        `GET ${url} answered ${got.status}${await spaceErrorCode(got)}`
+      )
+    }
     sha512 = integrity(new Uint8Array(await got.arrayBuffer()))
   } else if (head.status === 404) {
     const headers = signedRequest(key, 'PUT', build.name, data, new Date())
@@ -602,7 +645,11 @@ export async function packUpload(
       body: data
     })
     if (put.status !== 200) {
-      throw new Error(`upload of ${build.name} answered ${put.status}`)
+      throw new Error(
+        `upload of ${build.name} answered ${put.status}${await spaceErrorCode(
+          put
+        )}`
+      )
     }
     uploaded = true
     ctx.log.info(`uploaded ${url}`)
@@ -642,6 +689,24 @@ export async function runTests(ctx: Stage): Promise<void> {
 }
 
 // ---- the Space ------------------------------------------------------------
+
+/**
+ * The S3 error code a refusal's XML body names (` (AccessDenied)`), or
+ * nothing. Only the <Code> element is kept: a signature error's body also
+ * carries the access key id.
+ */
+export async function spaceErrorCode(response: {
+  text?: () => Promise<string>
+}): Promise<string> {
+  let body = ''
+  try {
+    body = response.text == null ? '' : await response.text()
+  } catch {
+    return ''
+  }
+  const code = /<Code>([A-Za-z0-9.]{1,64})<\/Code>/.exec(body)?.[1]
+  return code == null ? '' : ` (${code})`
+}
 
 export interface SpaceKey {
   accessKeyId: string
