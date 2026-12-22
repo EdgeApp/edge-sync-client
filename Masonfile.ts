@@ -32,6 +32,13 @@ import { join } from 'node:path'
 //
 // A run without `pack` runs the repository's tests. Nothing is published to
 // npm, and nothing builds on push: every run is requested.
+//
+// This file is one of nine copies, one in each library the runner packs, and
+// Masonfile.test.ts beside it is the same in all of them. Only PACK, and
+// what PACK alone uses, is a repository's own (zcash-native also imports
+// Node's modules without `node:`, which its older types do not know). Change
+// the rest in all nine. A repository that installs with yarn 1 refuses pins
+// (refuseYarnPins).
 
 /** How this repository installs and builds before `npm pack`. */
 interface PackConfig {
@@ -112,7 +119,9 @@ export function setup(m: Setup): void {
           type: 'text',
           default: '{}',
           description:
-            'JSON map of package name to tarball URL, pinned before packing'
+            PACK.installer === 'yarn'
+              ? 'Not accepted: this repository installs with yarn 1, which cannot check a pin'
+              : 'JSON map of package name to tarball URL, pinned before packing'
         },
         pinsIntegrity: {
           type: 'text',
@@ -397,7 +406,11 @@ export function integrity(data: Uint8Array): string {
 
 // ---- the stages -----------------------------------------------------------
 
-/** What the build stage hands the upload stage. */
+/**
+ * What the build stage hands the upload stage. A type rather than an
+ * interface, so it is the Json a stage may return.
+ */
+// eslint-disable-next-line @typescript-eslint/consistent-type-definitions
 export type PackBuild = {
   name: string
   version: string
@@ -514,7 +527,12 @@ export async function checkPackedMain(
     quiet: true
   })
   if (result.code !== 0) {
-    throw new Error(`the tarball has no ${main}, package.json's main`)
+    const said = result.stderr.trim()
+    throw new Error(
+      `the tarball has no readable ${main}, package.json's main${
+        said === '' ? '' : `: ${said}`
+      }`
+    )
   }
 }
 
@@ -555,6 +573,8 @@ export async function packBuild(ctx: Stage): Promise<PackBuild> {
   await mkdir(out, { recursive: true })
   await ctx.log.section('pack', async () => {
     try {
+      // prepare and prepack build the library, and an npmrc on the builder
+      // may turn scripts off, which npm pack would obey without an error.
       await ctx.sh(
         withPath(`npm pack --ignore-scripts=false --pack-destination ${OUT}`),
         { env }
@@ -587,7 +607,8 @@ export async function packBuild(ctx: Stage): Promise<PackBuild> {
   return result
 }
 
-/** The pack record: what consumers pin. */
+/** The pack record: what consumers pin. A type, so it is Json too. */
+// eslint-disable-next-line @typescript-eslint/consistent-type-definitions
 export type PackJson = {
   url: string
   sha512: string
@@ -654,7 +675,8 @@ export async function packUpload(
     uploaded = true
     ctx.log.info(`uploaded ${url}`)
   } else {
-    throw new Error(`HEAD ${build.name} answered ${head.status}`)
+    const code = await refusalCode(http, key, origin, build.name)
+    throw new Error(`HEAD ${build.name} answered ${head.status}${code}`)
   }
 
   const pack: PackJson = {
@@ -695,17 +717,38 @@ export async function runTests(ctx: Stage): Promise<void> {
  * nothing. Only the <Code> element is kept: a signature error's body also
  * carries the access key id.
  */
-export async function spaceErrorCode(response: {
-  text?: () => Promise<string>
-}): Promise<string> {
+export async function spaceErrorCode(
+  response: Pick<Response, 'text'>
+): Promise<string> {
   let body = ''
   try {
-    body = response.text == null ? '' : await response.text()
+    body = await response.text()
   } catch {
+    // The status is the error; an unreadable body must not replace it.
     return ''
   }
   const code = /<Code>([A-Za-z0-9.]{1,64})<\/Code>/.exec(body)?.[1]
   return code == null ? '' : ` (${code})`
+}
+
+/**
+ * Why the Space refused a HEAD, whose answer has no body to say: the error
+ * code of the same request made as a GET, or nothing when that tells no more.
+ */
+async function refusalCode(
+  http: typeof fetch,
+  key: SpaceKey,
+  origin: string,
+  name: string
+): Promise<string> {
+  const headers = signedRequest(key, 'GET', name, new Uint8Array(), new Date())
+  try {
+    const got = await http(`${origin}/${name}`, { headers })
+    return got.status === 200 ? '' : await spaceErrorCode(got)
+  } catch {
+    // The HEAD's status is the error; this only adds to it.
+    return ''
+  }
 }
 
 export interface SpaceKey {
@@ -743,7 +786,7 @@ export function spaceKey(text: string): SpaceKey {
  */
 export function signedRequest(
   key: SpaceKey,
-  method: 'HEAD' | 'PUT',
+  method: 'GET' | 'HEAD' | 'PUT',
   name: string,
   body: Uint8Array,
   now: Date
