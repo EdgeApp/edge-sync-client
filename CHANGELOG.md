@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+## 0.2.10 (2026-12-26)
+
+- added: Mason workflow that packs a commit of this package, so the app can be tested with it before a release.
 - changed: Build the published types with TypeScript 5.0, which types the `iv_hex`, `encryptionType` and `data_base64` fields in `rest-types.d.ts` as `string`, `number` and `string` where they were `any`. A consumer that relied on `any` there may see new type errors.
 
 ## 0.2.9 (2024-02-26)
