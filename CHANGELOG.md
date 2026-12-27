@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- changed: Build the published types with TypeScript 5.0, which types the `iv_hex`, `encryptionType` and `data_base64` fields in `rest-types.d.ts` as `string`, `number` and `string` where they were `any`. A consumer that relied on `any` there may see new type errors.
+
 ## 0.2.9 (2024-02-26)
 
 - added: Detect conflicts while creating repos, and report these with a new `ConflictError` type.
