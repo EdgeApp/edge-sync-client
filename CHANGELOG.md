@@ -7,6 +7,8 @@
 - added: Mason workflow that packs a commit of this package, so the app can be tested with it before a release.
 - changed: Build the published types with TypeScript 5.0, which types the `iv_hex`, `encryptionType` and `data_base64` fields in `rest-types.d.ts` as `string`, `number` and `string` where they were `any`. A consumer that relied on `any` there may see new type errors.
 - fixed: Give each request its own shuffled copy of the sync server list, so overlapping requests on one client no longer try a server twice or skip one.
+- fixed: Give up on an info server that has not answered within 10 seconds, and ask the next one for the server list.
+- fixed: Keep looking up the server list after an info server's answer has an empty `infoServers` list.
 
 ## 0.2.9 (2024-02-26)
 

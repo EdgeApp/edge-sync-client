@@ -3,6 +3,7 @@ import { FetchFunction } from 'serverlet'
 
 import { asEdgeServers, EdgeServers } from '../types/base-types'
 import { NetworkError } from '../types/error'
+import { withTimeout } from '../util/timeout'
 import { makeTtlCache } from '../util/ttl-cache'
 
 const defaultEdgeServers: Required<EdgeServers> = {
@@ -27,6 +28,7 @@ interface InfoClientOptions {
   log?: (message: string) => void
   edgeServers?: EdgeServers
   edgeServersCacheTTL?: number
+  edgeServersTimeout?: number
 }
 
 export function makeInfoClient(opts: InfoClientOptions = {}): InfoClient {
@@ -50,8 +52,12 @@ export function makeInfoClient(opts: InfoClientOptions = {}): InfoClient {
               (cache.current = {
                 ...cache.current,
                 ...value,
-                // Treat infoServers specially in order to avoid disconnection
-                infoServers: value.infoServers ?? defaultEdgeServers.infoServers
+                // Treat infoServers specially in order to avoid disconnection.
+                // An empty list would turn off every later lookup:
+                infoServers:
+                  value.infoServers?.length === 0
+                    ? cache.current.infoServers
+                    : value.infoServers ?? defaultEdgeServers.infoServers
               })
           )
           .catch(async err => {
@@ -83,7 +89,12 @@ async function fetchEdgeServers(
   infoServers: string[],
   opts: InfoClientOptions = {}
 ): Promise<EdgeServers> {
-  const { log = () => {}, fetch = crossFetch } = opts
+  const {
+    log = () => {},
+    fetch = crossFetch,
+    // 10 seconds by default, so a silent server can't stop the lookup
+    edgeServersTimeout = 10 * 1000
+  } = opts
   let error: unknown = new Error('No info servers')
 
   // Retrieve the server lists from one of the info servers
@@ -93,12 +104,16 @@ async function fetchEdgeServers(
     const uri = `${infoServer}${endpoint}`
 
     try {
-      const response = await fetch(uri, {
-        method,
-        headers: {
-          'Content-Type': 'application/json'
-        }
-      }).catch(error => {
+      const response = await withTimeout(
+        fetch(uri, {
+          method,
+          headers: {
+            'Content-Type': 'application/json'
+          }
+        }),
+        edgeServersTimeout,
+        `Timed out after ${edgeServersTimeout}ms`
+      ).catch(error => {
         const time = Date.now() - start
         const message = `${method} ${uri} failed in ${time}ms, ${String(error)}`
         log(message)
@@ -116,7 +131,14 @@ async function fetchEdgeServers(
 
       // Successful response
       log(message)
-      const responseBody = await response.text()
+      const responseBody = await withTimeout(
+        response.text(),
+        edgeServersTimeout,
+        `${method} ${uri} timed out sending its answer`
+      ).catch(error => {
+        log(String(error))
+        throw error
+      })
       const out = JSON.parse(responseBody)
       return asEdgeServers(out)
     } catch (e) {
